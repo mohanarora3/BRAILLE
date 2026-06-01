@@ -1,342 +1,214 @@
-"""
-File Name: braille_app.py
-Description: Real-Time Hybrid Braille Letter Segmentation + Custom CNN Classifier
-=================================================================================
-Controls:
-    Mouse Drag : Draw a green box around the Braille text line to isolate it.
-    [S]        : Speak the current translated string immediately.
-    [C]        : Clear the screen text buffer.
-    [R]        : Reset the green ROI tracking frame (re-enables full screen tracking).
-    [Q]        : Quit application.
-"""
-
+import os
 import cv2
 import numpy as np
-import time
-import threading
-import sys
-import os
+import torch
+import torch.nn as nn
 
-# ── 1. INITIALIZE TTS AUDIO ENGINE ───────────────────────────────────────────
-try:
-    import pyttsx3
-    _ENGINE = pyttsx3.init()
-    _ENGINE.setProperty("rate", 150)
-    _ENGINE.setProperty("volume", 1.0)
-    _TTS_OK = True
-except Exception:
-    _TTS_OK = False
+# --- 1. ARCHITECTURE MATCHING YOUR TRAINED WEIGHTS ---
+class BrailleCNN(nn.Module):
+    def __init__(self, num_classes=26):
+        super(BrailleCNN, self).__init__()
+        self.features = nn.Sequential(
+            nn.Conv2d(1, 32, kernel_size=3, padding=1),             # features.0
+            nn.BatchNorm2d(32),                                      # features.1
+            nn.ReLU(),                                               # features.2
+            nn.MaxPool2d(2, 2),                                      # features.3
+            
+            nn.Conv2d(32, 64, kernel_size=3, padding=1),            # features.4
+            nn.BatchNorm2d(64),                                      # features.5
+            nn.ReLU(),                                               # features.6
+            nn.MaxPool2d(2, 2),                                      # features.7
+            
+            nn.Conv2d(64, 128, kernel_size=3, padding=1),           # features.8
+            nn.BatchNorm2d(128),                                     # features.9
+            nn.ReLU(),                                               # features.10
+            nn.MaxPool2d(2, 2)                                       # features.11
+        )
+        
+        self.classifier = nn.Sequential(
+            nn.ReLU(),                                               # classifier.0
+            nn.Linear(128 * 4 * 4, 256),                            # classifier.1
+            nn.ReLU(),                                               # classifier.2
+            nn.Dropout(0.5),                                         # classifier.3
+            nn.Linear(256, num_classes)                              # classifier.4
+        )
 
-def speak(text: str):
-    def _run():
-        if _TTS_OK and text.strip():
-            _ENGINE.say(text)
-            _ENGINE.runAndWait()
-    threading.Thread(target=_run, daemon=True).start()
+    def forward(self, x):
+        x = self.features(x)
+        x = x.view(x.size(0), -1)
+        x = self.classifier(x)
+        return x
 
 
-# ── 2. MODEL PROFILE CONFIGURATION ───────────────────────────────────────────
-CNN_PTH = "braille_model.pth"
+# --- 2. TRANSCRIPTION PIPELINE CLASS ---
+class BrailleImageUploaderTranscriber:
+    def __init__(self, weights_path, num_classes=26, labels_dict=None):
+        print("[INFO] Initializing PyTorch upload parser engine...")
+        self.device = torch.device("mps" if torch.backends.mps.is_available() else "cuda" if torch.cuda.is_available() else "cpu")
+        print(f"[INFO] Using processing hardware device: {self.device}")
+        
+        self.model = BrailleCNN(num_classes=num_classes)
+        self.model.load_state_dict(torch.load(weights_path, map_location=self.device))
+        self.model.to(self.device)
+        self.model.eval()
+        
+        self.input_height = 32
+        self.input_width = 32
 
-def load_custom_cnn():
-    print("=" * 70)
-    print("[System] Looking for braille model weights (.pth) in workspace root")
-    print("=" * 70)
+        if labels_dict:
+            self.labels = labels_dict
+        else:
+            self.labels = {i: chr(97 + i) for i in range(num_classes)}
 
-    if os.path.exists(os.path.join(os.getcwd(), CNN_PTH)):
-        path = os.path.join(os.getcwd(), CNN_PTH)
-        try:
-            import torch
-            import torch.nn as nn
+    def preprocess_uploaded_image(self, img_path):
+        raw_frame = cv2.imread(img_path)
+        if raw_frame is None:
+            raise ValueError(f"[ERROR] Selected file is not a valid image: {img_path}")
+            
+        # FIXED: Normalize the image size to 1000px width so high-res screenshots don't break our pixel metrics
+        target_width = 1000
+        h_orig, w_orig = raw_frame.shape[:2]
+        scale_ratio = target_width / float(w_orig)
+        target_height = int(h_orig * scale_ratio)
+        frame = cv2.resize(raw_frame, (target_width, target_height))
+        
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        blurred = cv2.GaussianBlur(gray, (5, 5), 0)
+        
+        # Sobel edge extraction
+        grad_x = cv2.Sobel(blurred, cv2.CV_16S, 1, 0, ksize=3)
+        grad_y = cv2.Sobel(blurred, cv2.CV_16S, 0, 1, ksize=3)
+        
+        abs_grad_x = cv2.convertScaleAbs(grad_x)
+        abs_grad_y = cv2.convertScaleAbs(grad_y)
+        grad_magnitude = cv2.addWeighted(abs_grad_x, 0.5, abs_grad_y, 0.5, 0)
+        
+        # FIXED: Increased threshold limit to 45 to cut off glowing/bleeding pixel borders
+        _, thresh = cv2.threshold(grad_magnitude, 45, 255, cv2.THRESH_BINARY)
+        return frame, gray, thresh
 
-            class BrailleCNN(nn.Module):
-                def __init__(self, n_classes=26):
-                    super().__init__()
-                    self.features = nn.Sequential(
-                        nn.Conv2d(1, 32, 3, padding=1), nn.BatchNorm2d(32), nn.ReLU(),
-                        nn.MaxPool2d(2),
-                        nn.Conv2d(32, 64, 3, padding=1), nn.BatchNorm2d(64), nn.ReLU(),
-                        nn.MaxPool2d(2),
-                        nn.Conv2d(64, 128, 3, padding=1), nn.BatchNorm2d(128), nn.ReLU(),
-                        nn.AdaptiveAvgPool2d((4, 4)),
-                    )
-                    self.classifier = nn.Sequential(
-                        nn.Flatten(),
-                        nn.Linear(128 * 4 * 4, 256), nn.ReLU(), nn.Dropout(0.4),
-                        nn.Linear(256, n_classes),
-                    )
-                def forward(self, x):
-                    return self.classifier(self.features(x))
+    def segment_and_sort_cells(self, thresh_img, row_threshold=30):
+        img_h, img_w = thresh_img.shape[:2]
+        
+        # Cut off the lower alphabet labels cleanly
+        mask_height = int(img_h * 0.65)
+        masked_thresh = thresh_img.copy()
+        masked_thresh[mask_height:, :] = 0 
+        
+        # FIXED: Ultra-narrow kernel (3 pixels wide, 35 pixels tall)
+        # This prevents any horizontal bleeding while forcing vertical dot grouping
+        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 35))
+        dilated = cv2.dilate(masked_thresh, kernel, iterations=1)
+        
+        contours, _ = cv2.findContours(dilated, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        
+        raw_boxes = []
+        for ctr in contours:
+            x, y, w, h = cv2.boundingRect(ctr)
+            area = w * h
+            aspect_ratio = h / float(w) if w > 0 else 0
+            
+            # FIXED: Lowered minimum area requirements so single-dot or dual-dot characters (like 'A' and 'C') don't get skipped
+            if area > 40 and h > 15:
+                raw_boxes.append([x, y, w, h])
+                
+        if not raw_boxes:
+            return []
 
-            model = BrailleCNN(n_classes=26)
-            state = torch.load(path, map_location="cpu")
-            if isinstance(state, dict):
-                model.load_state_dict(state)
+        # Row grouping alignment sequence
+        raw_boxes = sorted(raw_boxes, key=lambda b: b[1])
+        structured_lines = []
+        current_line = [raw_boxes[0]]
+        
+        for box in raw_boxes[1:]:
+            if abs(box[1] - current_line[-1][1]) < row_threshold:
+                current_line.append(box)
             else:
-                model = state
-
-            model.eval()
-            print(f"[Framework Detection] Loaded PyTorch model from: {path}")
-            return ("pytorch", model)
-        except Exception as e:
-            print(f"[PyTorch Initialization Failed]: {e}")
-
-    print("[Warning] No custom weights found. Using algorithmic fallback translator.")
-    return ("fallback", None)
-
-
-def run_cnn_inference(model_tuple, cell_img):
-    framework, model = model_tuple
-    if cell_img.size == 0: 
-        return ('?', 0.0)
-    
-    # Scale strictly within [0, 1] to mirror your training setup exactly
-    img_28 = cv2.resize(cell_img, (28, 28)).astype(np.float32) / 255.0
-
-    if framework == "pytorch":
-        import torch
-        t = torch.tensor(img_28, dtype=torch.float32).unsqueeze(0).unsqueeze(0)
-        with torch.no_grad():
-            try:
-                output = model(t)
-            except Exception:
-                output = model(t.cpu())
-            probabilities = torch.softmax(output, dim=1)
-            confidence = float(probabilities.max())
-            predicted_letter = chr(ord('a') + output.argmax(1).item())
-            return (predicted_letter, confidence)
-            
-    return (None, 0.0)
-
-
-# ── 3. HARDENED SEGMENTATION PIPELINE (OPTIMIZED FOR PHONES/PAPER) ───────────
-def preprocess_frame(roi_bgr):
-    """ Isolates clean dark circular dots on a clear white background background """
-    gray = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2GRAY)
-    
-    # Sharpen image to make dot edges crisp before thresholding
-    sharp_kernel = np.array([[-1,-1,-1], [-1,9,-1], [-1,-1,-1]])
-    gray = cv2.filter2D(gray, -1, sharp_kernel)
-    
-    # Smooth local sensor static
-    blur = cv2.GaussianBlur(gray, (3, 3), 0)
-    
-    # Combined Otsu's global binarization for clear dot separation
-    _, thresh = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    
-    # If the image inverted accidentally (dark background), correct it back to white
-    white_area = np.sum(thresh == 255)
-    black_area = np.sum(thresh == 0)
-    if black_area > white_area:
-        thresh = cv2.bitwise_not(thresh)
+                structured_lines.append(sorted(current_line, key=lambda b: b[0]))
+                current_line = [box]
+        structured_lines.append(sorted(current_line, key=lambda b: b[0]))
         
-    return thresh
+        return structured_lines
 
+    def prepare_crop_for_model(self, cropped_gray):
+        _, cell_thresh = cv2.threshold(cropped_gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+        resized = cv2.resize(cell_thresh, (self.input_width, self.input_height))
+        normalized = resized.astype("float32") / 255.0
+        return normalized
 
-def find_letter_cells(thresh, roi_h, roi_w):
-    """ Finds clusters of dots and bounds them into individual character slices """
-    # Invert momentarily to identify dark contours
-    inv_thresh = cv2.bitwise_not(thresh)
-    contours, _ = cv2.findContours(inv_thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    
-    valid_dots = []
-    for c in contours:
-        area = cv2.contourArea(c)
-        # Filters out large structures like phone bezels, glasses, and face lines
-        if area < 6 or area > 350: 
-            continue
-        x, y, w, h = cv2.boundingRect(c)
+    def transcribe_uploaded_file(self, img_path):
+        original_frame, gray_img, thresh_img = self.preprocess_uploaded_image(img_path)
+        structured_lines = self.segment_and_sort_cells(thresh_img)
         
-        # Enforce near-circular dot aspect ratios
-        if 0.4 < (w / max(h, 1)) < 2.2:
-            valid_dots.append((x + w//2, y + h//2, x, y, w, h))
-            
-    if not valid_dots: 
-        return []
-        
-    # Dynamically determine letter spaces based on median dot width
-    avg_w = np.median([d[4] for d in valid_dots])
-    X_DIST_LIMIT = avg_w * 5.0
-    Y_DIST_LIMIT = avg_w * 6.5
-    
-    cells = []
-    used = [False] * len(valid_dots)
-    
-    for i in range(len(valid_dots)):
-        if used[i]: 
-            continue
-        cluster = [valid_dots[i]]
-        used[i] = True
-        
-        expanded = True
-        while expanded:
-            expanded = False
-            for j in range(len(valid_dots)):
-                if used[j]: 
-                    continue
-                for member in cluster:
-                    if (abs(valid_dots[j][0] - member[0]) < X_DIST_LIMIT and 
-                        abs(valid_dots[j][1] - member[1]) < Y_DIST_LIMIT):
-                        cluster.append(valid_dots[j])
-                        used[j] = True
-                        expanded = True
-                        break
-                        
-        xs = [d[2] for d in cluster] + [d[2]+d[4] for d in cluster]
-        ys = [d[3] for d in cluster] + [d[3]+d[5] for d in cluster]
-        
-        # Padding around segmented clusters
-        pad = int(avg_w * 0.7)
-        bx = max(0, min(xs) - pad)
-        by = max(0, min(ys) - pad)
-        bw = min(roi_w - bx, max(xs) - min(xs) + 2*pad)
-        bh = min(roi_h - by, max(ys) - min(ys) + 2*pad)
-        
-        # Sanity check: prevent letters from being thin lines
-        if bw > 10 and bh > 10:
-            cells.append((bx, by, bw, bh))
-        
-    # Order layout characters from left-to-right
-    cells.sort(key=lambda b: b[0])
-    return cells
+        final_paragraph = []
+        img_h, img_w = gray_img.shape[:2]
+        print(f"\n[INFO] Identified {len(structured_lines)} lines of text. Segmenting individual characters...")
 
-
-# ── 4. INTERACTIVE MOUSE CALLBACK HANDLERS ───────────────────────────────────
-roi_pts = []
-drawing = False
-
-def mouse_callback(event, x, y, flags, param):
-    global roi_pts, drawing
-    if event == cv2.EVENT_LBUTTONDOWN:
-        roi_pts = [(x, y)]
-        drawing = True
-    elif event == cv2.EVENT_MOUSEMOVE and drawing:
-        if len(roi_pts) == 2: roi_pts[1] = (x, y)
-        else: roi_pts.append((x, y))
-    elif event == cv2.EVENT_LBUTTONUP:
-        if len(roi_pts) == 1: roi_pts.append((x, y))
-        else: roi_pts[1] = (x, y)
-        drawing = False
-
-
-# ── 5. RUNTIME PROCESSING LOOP ───────────────────────────────────────────────
-def main():
-    global roi_pts, drawing
-    model_tuple = load_custom_cnn()
-
-    cap = cv2.VideoCapture(0)
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
-
-    if not cap.isOpened():
-        print("[Error] Could not initialize video feed.")
-        return
-
-    WIN_NAME = "Braille Real-Time Detection Model Interface"
-    cv2.namedWindow(WIN_NAME)
-    cv2.setMouseCallback(WIN_NAME, mouse_callback)
-
-    text_buffer = []
-    last_spoken_sentence = ""
-    last_action_time = time.time()
-    AUTO_SPEAK_DELAY = 2.5
-
-    while True:
-        ret, frame = cap.read()
-        if not ret: 
-            continue
-
-        display_frame = frame.copy()
-        now = time.time()
-
-        # Handle active tracking boundaries
-        if len(roi_pts) == 2:
-            (x1, y1), (x2, y2) = roi_pts
-            rx, ry = min(x1, x2), min(y1, y2)
-            rw, rh = max(5, abs(x2 - x1)), max(5, abs(y2 - y1))
-        else:
-            # Full window fallback if no region is dragged out manually
-            rx, ry, rw, rh = 0, 0, frame.shape[1], frame.shape[0]
-
-        # UI Overlay Feedback
-        border_color = (0, 165, 255) if drawing else (0, 255, 0)
-        if len(roi_pts) == 2:
-            cv2.rectangle(display_frame, (rx, ry), (rx + rw, ry + rh), border_color, 2)
-        else:
-            cv2.putText(display_frame, "Tip: Drag a tight box over your phone/paper to freeze out camera clutter.",
-                        (30, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 165, 255), 2)
-
-        current_frame_chars = []
-
-        if rw > 20 and rh > 20:
-            roi_img = frame[ry:ry+rh, rx:rx+rw]
-            thresh_img = preprocess_frame(roi_img)
-            letter_cells = find_letter_cells(thresh_img, rh, rw)
-
-            # Outputs processing steps live for verification
-            cv2.imshow("Preprocessed Threshold Feed", thresh_img)
-
-            for i, (cx, cy, cw, ch) in enumerate(letter_cells):
-                cell_crop = thresh_img[cy:cy+ch, cx:cx+cw]
+        for idx, line in enumerate(structured_lines):
+            line_text = ""
+            for i in range(len(line)):
+                x, y, w, h = line[i]
                 
-                # Execute inference through the neural network
-                char, confidence = run_cnn_inference(model_tuple, cell_crop)
+                # Apply balanced padding around the isolated characters
+                pad_w = int(w * 0.15)
+                pad_h = int(h * 0.10)
                 
-                if char is None or model_tuple[0] == "fallback":
-                    char = "?"
-                    confidence = 0.0
-
-                current_frame_chars.append(char)
-                gx, gy = rx + cx, ry + cy
+                x1 = max(0, x - pad_w)
+                y1 = max(0, y - pad_h)
+                x2 = min(img_w, x + w + pad_w)
+                y2 = min(img_h, y + h + pad_h)
                 
-                # Render tracking labels onto output feed
-                cv2.rectangle(display_frame, (gx, gy), (gx + cw, gy + ch), (0, 255, 0), 2)
-                label_string = f"{char.upper()} {int(confidence * 100)}%"
-                cv2.putText(display_frame, label_string, (gx, gy - 8),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 2, cv2.LINE_AA)
-
-        # ── TRANSLATION STREAM COMPILATION ────────────────────────────────────
-        detected_string = "".join(current_frame_chars)
-        if detected_string and detected_string != last_spoken_sentence:
-            text_buffer = current_frame_chars
-            last_action_time = now
+                # Draw green feedback squares
+                cv2.rectangle(original_frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
+                
+                cropped_cell = gray_img[y1:y2, x1:x2]
+                model_ready_tensor = self.prepare_crop_for_model(cropped_cell)
+                
+                tensor_img = torch.from_numpy(model_ready_tensor).unsqueeze(0).unsqueeze(0).to(self.device).float()
+                
+                with torch.no_grad():
+                    outputs = self.model(tensor_img)
+                    _, predicted_idx = torch.max(outputs, 1)
+                
+                char = self.labels.get(predicted_idx.item(), "?")
+                line_text += char
+                
+                # Spacing gap divider logic
+                if i < len(line) - 1:
+                    next_x = line[i+1][0]
+                    space_gap = next_x - (x + w)
+                    if space_gap > (w * 1.5):
+                        line_text += " "
             
-        if text_buffer and (now - last_action_time) > AUTO_SPEAK_DELAY:
-            sentence = "".join(text_buffer).replace("?", "").strip()
-            if sentence and sentence != last_spoken_sentence:
-                speak(sentence)
-                last_spoken_sentence = sentence
-                text_buffer.clear()
-
-        # Render UI Bottom Status Bar
-        h_f, w_f, _ = display_frame.shape
-        overlay = display_frame.copy()
-        cv2.rectangle(overlay, (0, h_f - 85), (w_f, h_f), (15, 15, 15), -1)
-        cv2.addWeighted(overlay, 0.8, display_frame, 0.2, 0, display_frame)
-
-        current_view = "".join(text_buffer) if text_buffer else "".join(current_frame_chars)
-        cv2.putText(display_frame, f"Detected String: {current_view.upper()}", (25, h_f - 50),
-                    cv2.FONT_HERSHEY_DUPLEX, 0.8, (255, 255, 255), 1, cv2.LINE_AA)
-        cv2.putText(display_frame, "Controls: [S] Speak | [C] Clear | [R] Reset ROI Tracker | [Q] Quit", 
-                    (25, h_f - 20), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (160, 160, 160), 1, cv2.LINE_AA)
-
-        cv2.imshow(WIN_NAME, display_frame)
-
-        key = cv2.waitKey(1) & 0xFF
-        if key == ord('q'):
-            break
-        elif key == ord('s'):
-            speak("".join(current_frame_chars).replace("?", ""))
-        elif key == ord('c'):
-            text_buffer.clear()
-            last_spoken_sentence = ""
-        elif key == ord('r'):
-            roi_pts = []
-            text_buffer.clear()
-
-    cap.release()
-    cv2.destroyAllWindows()
+            print(f"  -> Row {idx + 1}: {line_text}")
+            final_paragraph.append(line_text)
+            
+        output_name = "transcription_visualized.jpg"
+        cv2.imwrite(output_name, original_frame)
+        print(f"\n[INFO] Layout blueprint saved locally to: {output_name}")
+        
+        cv2.imshow("Processed Output Blueprint (Press any key to close)", cv2.resize(original_frame, (900, 650)))
+        cv2.waitKey(0)
+        cv2.destroyAllWindows()
+        
+        return "\n".join(final_paragraph)
 
 
+# --- 3. APPLICATION INITIALIZATION ---
 if __name__ == "__main__":
-    main()
+    WEIGHTS = "/Users/mohanaarora/Desktop/brallie/braille_model.pth"
+    MY_LABELS = {i: chr(97 + i) for i in range(26)}
+    
+    print("\n" + "="*80)
+    print("                 PRECISION BRAILLE SEGMENTATION SYSTEM")
+    print("="*80)
+    
+    SELECTED_FILE = input("Please paste or type the absolute path of your Braille image file:\n>>> ").strip()
+    SELECTED_FILE = SELECTED_FILE.replace("'", "").replace('"', '')
+
+    if SELECTED_FILE and os.path.exists(SELECTED_FILE):
+        transcriber = BrailleImageUploaderTranscriber(weights_path=WEIGHTS, num_classes=26, labels_dict=MY_LABELS)
+        result = transcriber.transcribe_uploaded_file(SELECTED_FILE)
+        print("\nFINAL TRANSLATED OUTPUT:\n" + result + "\n" + "="*80)
+    else:
+        print(f"\n[ERROR] Path invalid: '{SELECTED_FILE}'")

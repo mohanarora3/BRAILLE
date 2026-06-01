@@ -1,22 +1,4 @@
 
-"""
-prepare_dataset.py  — fixes flat dataset → ImageFolder structure
-================================================================
-Your files look like:  a1_JPG8dim.jpg  b1_JPG0rot.jpg  etc.
-The letter is the FIRST CHARACTER of the filename.
-
-This script copies every image into:
-    dataset_ready/
-        a/  a1_JPG8dim.jpg  a1_JPG8rot.jpg ...
-        b/  b1_JPG0rot.jpg ...
-        ...
-
-Run ONCE before training:
-    python prepare_dataset.py --src /path/to/flat/folder --dst dataset_ready
-Then train:
-    python train_braille_model.py --data dataset_ready
-"""
-
 import os, shutil, argparse
 from pathlib import Path
 
